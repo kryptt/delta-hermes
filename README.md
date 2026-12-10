@@ -63,6 +63,12 @@ Hermes session ──hooks──▶ ACP records ──▶ disk outbox ──▶ 
   contract-recommended path and, in practice, the only one that is reliable
   for a server-backed CLI daemon. The outbox is drained on turn end and on
   demand; undelivered records survive restarts.
+- The watch retries transient failures with backoff (capped at 60 s) but
+  **parks** on a terminal CLI error (`retryable: false`, e.g. `sign in to
+  Delta first`): it logs the reason once to `plugin.log`, `/delta-status`
+  shows it, and `/delta-join` resumes it. There is one watch per binding per
+  process (it survives plugin reloads), and Hermes managed-worker processes
+  never start one.
 - **Supersession is cooperative** (Hermes has no in-flight abort hook): a
   `fenced` receipt or `producer.turn superseded` from the watch gates future
   auto-turns until a fresh mention arrives.

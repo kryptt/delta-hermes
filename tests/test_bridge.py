@@ -44,6 +44,9 @@ class BridgeTests(unittest.TestCase):
         for br in list(self.pkg._bridges.values()):
             if br.watch_proc is not None:
                 br.watch_proc.stop()
+        for w in self.pkg._WATCHES.values():
+            w.stop()
+        self.pkg._WATCHES.clear()
         self.tmp.cleanup()
 
     def test_contract_check_and_git_delta_filtering(self):
@@ -571,6 +574,78 @@ class BridgeTests(unittest.TestCase):
                  "content": {"text": "ping"}}
         self.assertFalse(self.bridge_mod._is_own_activity(human, {}, br))
 
+    # ---- watch supervision: terminal errors, one watch per binding ----
+
+    def _fake_watch_cli(self, error: dict) -> tuple[pathlib.Path, pathlib.Path]:
+        """A fake delta CLI that counts invocations and prints one error envelope."""
+        counter = pathlib.Path(self.tmp.name) / "calls"
+        script = pathlib.Path(self.tmp.name) / "delta-fake"
+        script.write_text(
+            f"#!/bin/sh\necho x >> '{counter}'\necho '{json.dumps({'error': error})}'\nexit 1\n",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        return counter, script
+
+    def test_watch_terminal_error_parks_without_retry(self):
+        counter, script = self._fake_watch_cli({
+            "code": "authentication_required", "reason": "authentication_required",
+            "message": "sign in to Delta first", "retryable": False,
+        })
+        br = self.bridge_mod.Bridge("sess_auth", "thread_1")
+        with mock.patch.object(self.bridge_mod, "DELTA_BIN", str(script)):
+            watch = self.bridge_mod.Watch(br, lambda text: None)
+            watch.start()
+            watch.thread.join(timeout=10)
+        self.assertFalse(watch.thread.is_alive())
+        self.assertIn("sign in to Delta first", watch.parked)
+        self.assertEqual(len(counter.read_text().splitlines()), 1)
+
+    def test_watch_retryable_error_backs_off(self):
+        _, script = self._fake_watch_cli({
+            "code": "failed", "reason": "remote", "message": "disconnected", "retryable": True,
+        })
+        br = self.bridge_mod.Bridge("sess_retry", "thread_1")
+        watch = self.bridge_mod.Watch(br, lambda text: None)
+        delays = []
+
+        def fake_wait(delay):
+            delays.append(delay)
+            if len(delays) == 3:
+                watch._stop.set()
+            return False
+
+        with mock.patch.object(self.bridge_mod, "DELTA_BIN", str(script)), \
+             mock.patch.object(watch._stop, "wait", side_effect=fake_wait):
+            watch._run()
+        self.assertEqual(delays, [2, 4, 8])
+        self.assertIsNone(watch.parked)
+
+    def test_register_twice_and_reload_keep_one_watch(self):
+        self.bridge_mod.Bridge("sess_one", "thread_1").save()
+        def idle(w):
+            w._stop.wait()
+
+        with mock.patch.object(self.bridge_mod.Watch, "_run", idle), \
+             mock.patch.object(self.bridge_mod.Bridge, "flush_async"):
+            self.pkg.register(mock.MagicMock())
+            self.pkg._bridges.clear()  # force the re-attach path again
+            self.pkg.register(mock.MagicMock())
+            first = list(self.pkg._WATCHES.values())
+            # A plugin reload re-imports the package with fresh module globals.
+            pkg2, _ = _load_package(self.state_dir)
+            pkg2.register(mock.MagicMock())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(list(pkg2._WATCHES.values()), first)
+        self.assertTrue(first[0].thread.is_alive())
+
+    def test_managed_worker_starts_no_watch(self):
+        self.bridge_mod.Bridge("sess_worker", "thread_1").save()
+        with mock.patch.object(self.pkg, "_in_managed_worker", return_value=True), \
+             mock.patch.object(self.bridge_mod.Bridge, "flush_async"):
+            self.pkg.register(mock.MagicMock())
+        self.assertIn("sess_worker", self.pkg._bridges)
+        self.assertEqual(self.pkg._WATCHES, {})
 
 if __name__ == "__main__":
     unittest.main()

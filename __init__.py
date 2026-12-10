@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
+import threading
 
 from .bridge import (
     Bridge,
@@ -22,6 +24,7 @@ from .bridge import (
     SOURCE,
     STATE_DIR,
     Watch,
+    _log,
     check_contract,
     delta,
     parse_status_response,
@@ -35,16 +38,18 @@ _ctx = None
 _pending_user: dict[str, dict] = {}  # session_id -> {"message_id": str, "text": str}
 _session_keys: dict[str, str] = {}  # session_id -> session_key (learned from hooks)
 
-LOG_FILE = STATE_DIR / "plugin.log"
+# One Watch per binding per process. Hermes re-imports the plugin on reload
+# (fresh module globals) while old Watch threads keep running, so the registry
+# lives on `sys`, which survives re-imports. Keyed by binding file path.
+_WATCHES: dict[str, Watch] = sys.__dict__.setdefault("_delta_bridge_watches", {})
+_WATCH_LOCK: threading.Lock = sys.__dict__.setdefault("_delta_bridge_watch_lock", threading.Lock())
 
 
-def _log(msg: str) -> None:
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with LOG_FILE.open("a", encoding="utf-8") as f:
-            f.write(f"{msg}\n")
-    except Exception:  # noqa: BLE001
-        pass
+def _in_managed_worker() -> bool:
+    """Hermes runs some turns in short-lived `python -m agent.managed_worker`
+    processes; they record via hooks but must not run a watch of their own."""
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    return getattr(spec, "name", None) == "agent.managed_worker"
 
 
 def _bridge_for(session_id: str | None) -> Bridge | None:
@@ -60,14 +65,39 @@ def _bridge_for(session_id: str | None) -> Bridge | None:
 
 
 def _start_watch(bridge: Bridge) -> None:
-    if bridge.watch_proc is not None and bridge.watch_proc.proc and bridge.watch_proc.proc.poll() is None:
+    """Ensure exactly one Watch for this binding in this process.
+
+    Idempotent: a running or parked Watch is adopted (re-pointed at this
+    Bridge) instead of spawning another. A parked watch resumes only via
+    /delta-join, which stops it first."""
+    if _in_managed_worker():
         return
-    if bridge.watch_proc is not None:
-        bridge.watch_proc.stop()
-    watch = Watch(bridge, lambda text: _inject(bridge, text))
-    bridge.watch_proc = watch
-    watch.start()
+    key = str(bridge.binding_path)
+    with _WATCH_LOCK:
+        watch = _WATCHES.get(key)
+        if watch is not None and (
+            watch.thread.is_alive() or getattr(watch, "parked", None)
+        ):
+            watch.bridge = bridge
+            watch.inject = lambda text: _inject(bridge, text)
+            bridge.watch_proc = watch
+            return
+        if watch is not None:
+            watch.stop()
+        watch = Watch(bridge, lambda text: _inject(bridge, text))
+        _WATCHES[key] = watch
+        bridge.watch_proc = watch
+        watch.start()
     _log(f"watch started: session={bridge.session_id} thread={bridge.thread}")
+
+
+def _stop_watch(bridge: Bridge) -> None:
+    with _WATCH_LOCK:
+        watch = _WATCHES.pop(str(bridge.binding_path), None)
+    for w in (watch, bridge.watch_proc):
+        if w is not None:
+            w.stop()
+    bridge.watch_proc = None
 
 
 def _inject(bridge: Bridge, text: str) -> None:
@@ -289,9 +319,7 @@ def _cmd_delta_join(args, session_id=None, session_key=None, **kw):
     existing = _bridges.get(session_id) or Bridge.load(session_id)
     seen_ids = None
     if existing is not None:
-        if existing.watch_proc is not None:
-            existing.watch_proc.stop()
-            existing.watch_proc = None
+        _stop_watch(existing)
         if existing.thread == thread_id or existing.locator == locator:
             # Only carry over sequence bookkeeping when the existing binding was
             # recorded under the same producer source we just queried.
@@ -326,9 +354,7 @@ def _cmd_delta_leave(args, session_id=None, **kw):
     bridge = _bridges.get(session_id) or Bridge.load(session_id)
     if bridge is None:
         return "This session is not bridged to any Delta thread."
-    if bridge.watch_proc is not None:
-        bridge.watch_proc.stop()
-        bridge.watch_proc = None
+    _stop_watch(bridge)
     _bridges.pop(session_id, None)
     try:
         bridge.binding_path.unlink(missing_ok=True)
@@ -355,6 +381,8 @@ def _cmd_delta_status(args, session_id=None, **kw):
     watch_state = (
         "running"
         if watch and watch.proc and watch.proc.poll() is None
+        else f"parked ({watch.parked}); /delta-join to resume"
+        if watch and getattr(watch, "parked", None)
         else "stopped"
     )
     return (

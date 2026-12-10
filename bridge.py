@@ -188,6 +188,28 @@ PRODUCER_NAME = _default_producer_name(STATE_DIR)
 # own source so two profiles watching the same thread can never fence each other
 # (Delta allows one live producer per (source, external-id) pair).
 SOURCE = f"hermes-{PRODUCER_NAME.lower()}"
+LOG_FILE = STATE_DIR / "plugin.log"
+
+
+def _log(msg: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"{msg}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# Error codes that can never succeed on retry, whatever `retryable` says.
+TERMINAL_ERROR_CODES = {"authentication_required", "wrong_account"}
+
+
+def is_terminal_error(err: dict | None) -> bool:
+    """A CLI `--json` error envelope ({"error": {code, reason, message, retryable}})
+    that retrying cannot fix, e.g. `sign in to Delta first`."""
+    if not isinstance(err, dict):
+        return False
+    return err.get("retryable") is False or err.get("code") in TERMINAL_ERROR_CODES
 
 
 def _safe_session_filename(session_id: str) -> str:
@@ -855,16 +877,22 @@ class WatchState:
         self.live: bool = initial_live
         self.items: dict[str, dict] = {}
         self.comments: dict[str, dict] = {}
+        self.error: dict | None = None  # last CLI error envelope seen on stdout
 
 
 class Watch:
-    """Supervised `delta thread watch` subprocess with restart backoff."""
+    """Supervised `delta thread watch` subprocess with restart backoff.
+
+    A terminal CLI error (auth, `retryable: false`) parks the watch: it stops
+    retrying, records the reason in `parked`, and only a new Watch (from
+    /delta-join) resumes it."""
 
     def __init__(self, bridge: Bridge, inject):
         self.bridge = bridge
         self.inject = inject
         self._stop = threading.Event()
         self.proc: subprocess.Popen | None = None
+        self.parked: str | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -927,6 +955,15 @@ class Watch:
 
             if self._stop.is_set():
                 break
+            if is_terminal_error(state.error):
+                err = state.error
+                self.parked = f"{err.get('code')}: {err.get('message')}"
+                _log(
+                    f"watch parked: session={self.bridge.session_id} "
+                    f"thread={self.bridge.thread} reason={self.parked!r}; "
+                    "not retrying. Fix it, then run /delta-join to resume."
+                )
+                break
             if state.live:
                 attempts = 0
             delay = min(60, 2 * (2 ** min(attempts, 5)))
@@ -947,6 +984,9 @@ class Watch:
             except Exception:  # noqa: BLE001
                 continue
             if not isinstance(line, dict):
+                continue
+            if isinstance(line.get("error"), dict):
+                state.error = line["error"]
                 continue
             try:
                 _handle_watch_line(line, self.bridge, self.inject, state)
